@@ -5,9 +5,16 @@ on:
     - cron: '0 */2 * * *'
   workflow_dispatch:
 
+# Otomatis menutup action lama jika jadwal 2 jam berikutnya sudah masuk
+concurrency:
+  group: ${{ github.workflow }}-bot
+  cancel-in-progress: true
+
 jobs:
   run-converter:
     runs-on: ubuntu-latest
+    # Batas waktu 115 menit agar sesi yang tidak diproses otomatis berhenti sebelum jadwal berikutnya
+    timeout-minutes: 115
 
     steps:
       - name: Checkout Repository
