@@ -45,6 +45,14 @@ COVER_STYLES = {
     "5": "5. Tragedi Dukono (Tanpa Keyword + Tenda Baris 2)"
 }
 
+class CustomArticle(dict):
+    """Objek artikel kompatibel dengan feedparser untuk teks berita input manual"""
+    def __init__(self, title, summary, link=""):
+        super().__init__(title=title, summary=summary, link=link)
+        self.title = title
+        self.summary = summary
+        self.link = link
+
 state = {
     "articles": [],
     "current_idx": 0,
@@ -58,6 +66,7 @@ state = {
     "cover_source_img": "source_img.jpg",
     "bg_illustration_img": "bg_illus.jpg",
     "final_cover_img": "final_cover.png",
+    "waiting_for_custom_news": False,
     "waiting_for_cover_upload": False,
     "waiting_for_video_upload": False,
     "waiting_for_audio_upload": False,
@@ -66,12 +75,24 @@ state = {
     "uploaded_video_path": "user_video.mp4",
     "video_mode": "pan_image",
     "approved_bgm_path": None,
+    "last_mp4_path": "final_campersmagz_reel.mp4",
+    "last_add_bgm": True,
+    "in_last_touch": False,
+    "title_changed_in_lt": False,
     "music_gen_count": 0,
     "used_audio_urls": [],
     "custom_source_text": "",
     "custom_cover_source": "",
     "is_ai_art": False
 }
+
+def reset_waiting_flags():
+    state["waiting_for_custom_news"] = False
+    state["waiting_for_cover_upload"] = False
+    state["waiting_for_video_upload"] = False
+    state["waiting_for_audio_upload"] = False
+    state["waiting_for_custom_title"] = False
+    state["waiting_for_custom_bold"] = False
 
 def safe_send_message(chat_id, text, reply_markup=None, parse_mode="Markdown"):
     try:
@@ -238,6 +259,31 @@ def resolve_google_news_url(google_url):
         pass
     return google_url
 
+def search_bing_fallback_image(query_text):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Referer": "https://www.google.com/"
+    }
+    try:
+        q_str = urllib.parse.quote(query_text + " gunung pendakian")
+        bing_url = f"https://www.bing.com/images/search?q={q_str}&form=HDRSC2"
+        r = requests.get(bing_url, headers=headers, timeout=10)
+        img_urls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', r.text)
+        for cand in img_urls[:6]:
+            if any(b in cand.lower() for b in ["freepik", "vector", "icon"]):
+                continue
+            try:
+                c_data = requests.get(cand, headers=headers, timeout=8).content
+                c_img = Image.open(BytesIO(c_data)).convert("RGB")
+                if c_img.width >= 350 and c_img.height >= 220:
+                    c_img.save(state["cover_source_img"])
+                    return True
+            except:
+                continue
+    except:
+        pass
+    return False
+
 def scrape_full_article_and_image(article_entry):
     state["is_ai_art"] = False
     state["custom_cover_source"] = ""
@@ -250,7 +296,7 @@ def scrape_full_article_and_image(article_entry):
     real_url = resolve_google_news_url(article_entry.link)
     img_saved = False
 
-    if "news.google.com" not in real_url:
+    if real_url and "news.google.com" not in real_url:
         try:
             resp = requests.get(real_url, headers=headers, timeout=14)
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -292,26 +338,8 @@ def scrape_full_article_and_image(article_entry):
             print(f"Scrape artikel error: {e}")
 
     if not img_saved:
-        try:
-            clean_title = article_entry.title.rsplit("-", 1)[0].strip()
-            q_str = urllib.parse.quote(clean_title + " berita")
-            bing_url = f"https://www.bing.com/images/search?q={q_str}&form=HDRSC2"
-            r = requests.get(bing_url, headers=headers, timeout=10)
-            img_urls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', r.text)
-            for cand in img_urls[:6]:
-                if any(b in cand.lower() for b in ["freepik", "vector", "icon"]):
-                    continue
-                try:
-                    c_data = requests.get(cand, headers=headers, timeout=8).content
-                    c_img = Image.open(BytesIO(c_data)).convert("RGB")
-                    if c_img.width >= 350 and c_img.height >= 220:
-                        c_img.save(state["cover_source_img"])
-                        img_saved = True
-                        break
-                except:
-                    continue
-        except:
-            pass
+        clean_title = article_entry.title.rsplit("-", 1)[0].strip()
+        img_saved = search_bing_fallback_image(clean_title)
 
     if not img_saved:
         clean_title = article_entry.title.rsplit("-", 1)[0].strip()
@@ -461,7 +489,7 @@ def extract_clean_json(raw_text):
 
 def generate_converter_content(article):
     raw_title = article.title
-    source_hint = "Media Resmi"
+    source_hint = "Sumber Resmi Terkait"
     if " - " in raw_title:
         parts = raw_title.rsplit(" - ", 1)
         clean_t = parts[0].strip()
@@ -471,7 +499,7 @@ def generate_converter_content(article):
 
     summary_rss = re.sub(r"<[^>]+>", "", article.get("summary", "")).strip()
     full_body = state.get("full_article_text", "").strip()
-    combined_material = full_body if len(full_body) > 150 else summary_rss
+    combined_material = full_body if len(full_body) > 100 else summary_rss
 
     cta_mode = state.get("cta_choice", "otomatis")
     cta_prompt = CTA_INSTRUCTIONS.get(cta_mode, CTA_INSTRUCTIONS["otomatis"])
@@ -1179,10 +1207,6 @@ def create_video_overlays(custom_source=None):
 # 7. SISTEM MUSIK INSTRUMENTAL STUDIO ASLI (100% BEBAS DENGUNGAN UFO)
 # ==========================================
 def fetch_real_studio_instrumental(mood="chill", out_raw="downloaded_studio.mp3"):
-    """
-    Mencari dan mengunduh rekaman musik instrumen manusia asli (Gitar Akustik, Piano, Strings Sinematik)
-    melalui Internet Archive Open Audio API agar 100% organik seperti Reels Instagram @campersmagz.
-    """
     search_queries = {
         "urgent": [
             "cinematic+tension+instrumental",
@@ -1233,7 +1257,7 @@ def fetch_real_studio_instrumental(mood="chill", out_raw="downloaded_studio.mp3"
                     ]
                     random.shuffle(mp3_files)
                     for mf in mp3_files[:3]:
-                        dl_url = f"https://archive.org/download/{ident}/{ urllib.parse.quote(mf['name']) }"
+                        dl_url = f"https://archive.org/download/{ident}/{urllib.parse.quote(mf['name'])}"
                         if dl_url in state["used_audio_urls"]:
                             continue
                         aud_r = requests.get(dl_url, headers=headers, timeout=18)
@@ -1241,7 +1265,6 @@ def fetch_real_studio_instrumental(mood="chill", out_raw="downloaded_studio.mp3"
                             with open(out_raw, "wb") as f:
                                 f.write(aud_r.content)
                             state["used_audio_urls"].append(dl_url)
-                            print(f"Rekaman studio asli ({mood}) berhasil diunduh: {dl_url}")
                             return True
     except Exception as e:
         print(f"Archive Audio API info: {e}")
@@ -1249,14 +1272,8 @@ def fetch_real_studio_instrumental(mood="chill", out_raw="downloaded_studio.mp3"
     return False
 
 def karplus_strong_pluck(freq, duration_sec, sample_rate=44100, brightness=0.992):
-    """
-    Algoritma fisika dawai petik (Karplus-Strong):
-    Menghasilkan suara petikan senar gitar akustik / harpa / denting piano nyata yang langsung meluruh,
-    100% BEBAS dari dengungan gelombang sinus / UFO!
-    """
     n_samples = int(sample_rate * duration_sec)
     N = max(2, int(sample_rate / float(freq)))
-    # Inisialisasi dawai dengan impuls lembut (warm low-pass filtered burst)
     ring_buf = [random.uniform(-0.6, 0.6) for _ in range(N)]
     for i in range(1, N):
         ring_buf[i] = 0.5 * (ring_buf[i] + ring_buf[i - 1])
@@ -1269,19 +1286,12 @@ def karplus_strong_pluck(freq, duration_sec, sample_rate=44100, brightness=0.992
     return samples
 
 def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acoustic_score.wav"):
-    """
-    Komposer Akustik Dawai Petik & Perkusi Kayu (TANPA SINE DRONE / TANPA DENGUNGAN UFO):
-    - Seluruh nada menggunakan pemetik dawai Karplus-Strong (petikan senar gitar akustik & tuts piano pendek).
-    - Tidak ada satu pun gelombang berdengung (continuous drone) atau modulasi frekuensi (vibrato).
-    """
     sample_rate = 44100
     total_samples = int(sample_rate * duration)
     mix_left = [0.0] * total_samples
     mix_right = [0.0] * total_samples
 
-    # Variasi tangga nada & tempo setiap kali di-generate
     if mood == "urgent":
-        # Petikan gitar tegang & detak perkusi kayu cepat (berita SAR/Darurat)
         note_pool = [
             [146.83, 220.00, 293.66, 349.23, 440.00],
             [164.81, 246.94, 329.63, 392.00, 493.88],
@@ -1290,7 +1300,6 @@ def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acous
         step_sec = random.choice([0.22, 0.25, 0.28])
         bright = 0.994
     elif mood == "somber":
-        # Petikan gitar/piano balada lambat & menyentuh (berita duka)
         note_pool = [
             [110.00, 164.81, 220.00, 261.63, 329.63],
             [146.83, 220.00, 261.63, 349.23, 440.00],
@@ -1299,7 +1308,6 @@ def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acous
         step_sec = random.choice([0.55, 0.65, 0.75])
         bright = 0.988
     elif mood == "upbeat":
-        # Petikan gitar folk ceria & ritmis (jalur dibuka/kabar baik)
         note_pool = [
             [196.00, 246.94, 293.66, 392.00, 493.88],
             [261.63, 329.63, 392.00, 523.25, 659.25],
@@ -1308,7 +1316,6 @@ def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acous
         step_sec = random.choice([0.28, 0.32, 0.36])
         bright = 0.995
     else:
-        # Fingerstyle gitar alam gunung tenang (edukasi/regulasi)
         note_pool = [
             [174.61, 220.00, 261.63, 349.23, 440.00],
             [196.00, 246.94, 293.66, 392.00, 493.88],
@@ -1330,7 +1337,6 @@ def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acous
         start_idx = int(t_cursor * sample_rate)
         note_f = scale[pattern[step_idx % len(pattern)]]
 
-        # Kurva Dinamika: Awal pelan -> Puncak tengah kencang -> Akhir mereda
         if t_cursor < 1.5:
             vel = 0.50 + 0.50 * (t_cursor / 1.5)
         elif t_cursor <= 4.5:
@@ -1348,7 +1354,6 @@ def generate_acoustic_plucked_score_wav(mood="chill", duration=6, out_wav="acous
             mix_left[start_idx + j] += s_val * vel * pan_l
             mix_right[start_idx + j] += s_val * vel * pan_r
 
-        # Tambahkan petikan dawai bass akustik setiap 4 ketukan
         if step_idx % 4 == 0:
             bass_samples = karplus_strong_pluck(scale[0] * 0.5, duration_sec=1.8, sample_rate=sample_rate, brightness=0.985)
             for j, b_val in enumerate(bass_samples):
@@ -1382,14 +1387,6 @@ def get_audio_duration(filepath):
         return 0.0
 
 def prepare_mood_audio(mood="chill", duration=6, force_new=False):
-    """
-    Menyiapkan musik latar instrumen asli bergaya Reels CampersMagz (100% BEBAS UFO/DENGUNG):
-    1. Cek file MP3 lokal di repo (jika ada).
-    2. Cari dan unduh rekaman instrumen manusia asli (Gitar Akustik, Piano, Strings) via Internet Archive Audio API.
-    3. Potong pada bagian tengah lagu yang berbeda setiap kali 'Generate Musik Lain' diklik, dengan kurva dinamika:
-       awal fade-in lembut -> puncak di tengah -> akhir fade-out mulus.
-    4. Jika offline, gunakan Karplus-Strong Plucked Acoustic Guitar (dawai petik alami tanpa sine drone).
-    """
     mood = str(mood).lower().strip() if mood else "chill"
     if mood not in ["urgent", "somber", "upbeat", "chill"]:
         mood = "chill"
@@ -1399,10 +1396,8 @@ def prepare_mood_audio(mood="chill", duration=6, force_new=False):
     raw_audio = f"raw_studio_{mood}_{gen_idx}.mp3"
     processed_audio = f"ready_{mood}_{gen_idx}.mp3"
 
-    # Kurva dinamika berita: Masuk halus 1.2 detik, tengah penuh & jernih, mereda 1.3 detik di akhir
     af_cinematic = "afade=t=in:st=0:d=1.2,afade=t=out:st=4.7:d=1.3,loudnorm=I=-14:TP=-1.0:LRA=11"
 
-    # 1. Cek jika user punya koleksi lagu di repo lokal
     local_candidates = [f for f in os.listdir(".") if f.lower().startswith(f"bgm_{mood}") and f.lower().endswith(".mp3")]
     if local_candidates and not force_new:
         chosen_local = random.choice(local_candidates)
@@ -1411,10 +1406,8 @@ def prepare_mood_audio(mood="chill", duration=6, force_new=False):
             state["approved_bgm_path"] = processed_audio
             return processed_audio
 
-    # 2. Unduh Rekaman Instrumen Asli (Gitar Akustik / Piano / Strings) dari Internet Archive
     if fetch_real_studio_instrumental(mood=mood, out_raw=raw_audio):
         total_dur = get_audio_duration(raw_audio)
-        # Pilih titik potong di bagian tengah lagu (antara detik 12 s/d 45) agar langsung masuk ke melodi utama
         max_start = max(0, int(total_dur - duration - 3))
         start_sec = random.randint(10, min(45, max_start)) if max_start > 12 else 0
 
@@ -1427,7 +1420,6 @@ def prepare_mood_audio(mood="chill", duration=6, force_new=False):
             state["approved_bgm_path"] = processed_audio
             return processed_audio
 
-    # 3. Fallback Dawai Petik Akustik Karplus-Strong (Tanpa Sine Drone / 0% Dengungan UFO)
     wav_file = f"plucked_{mood}_{gen_idx}.wav"
     generate_acoustic_plucked_score_wav(mood=mood, duration=duration, out_wav=wav_file)
     subprocess.run([
@@ -1443,6 +1435,7 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
     overlay_logos, overlay_title = create_video_overlays(custom_source=c_src)
     output_mp4 = "final_campersmagz_reel.mp4"
     mood_b = state["converter_data"].get("mood_musik") or "chill"
+    state["last_add_bgm"] = add_instrumental
 
     if add_instrumental:
         if bgm_override_path and os.path.exists(bgm_override_path):
@@ -1458,6 +1451,10 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
     filter_fade_title = "[2:v]format=rgba,fade=t=in:st=0:d=0.8:alpha=1[title_faded]"
 
     if mode == "pan_image":
+        if not os.path.exists(state["cover_source_img"]):
+            # Fallback jika belum ada foto: pakai cover final sebagai sumber
+            Image.open(state["final_cover_img"]).save(state["cover_source_img"])
+
         vf = (
             "[0:v]scale=1350:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920:(iw-ow)*t/6:(ih-oh)/2[bg];"
@@ -1520,26 +1517,55 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
     proc.wait()
     if proc.returncode != 0:
         raise RuntimeError("FFmpeg gagal merender video 6 detik.")
+    state["last_mp4_path"] = output_mp4
     return output_mp4
 
 # ==========================================
-# 8. HANDLER INTERAKTIF TELEGRAM
+# 8. HANDLER INTERAKTIF TELEGRAM (INPUT TEKS MANUAL & MENU LAST TOUCH)
 # ==========================================
 def send_news_candidate():
-    if state["current_idx"] >= len(state["articles"]):
-        safe_send_message(TELEGRAM_CHAT_ID, "⚠️ Semua berita terbaru sudah ditampilkan.")
-        bot.stop_polling()
-        return
-    art = state["articles"][state["current_idx"]]
-    state["article"] = art
     markup = InlineKeyboardMarkup()
-    markup.row(
-        InlineKeyboardButton("✅ Pilih Berita Ini", callback_data="news_accept"),
-        InlineKeyboardButton("🔄 Pilih Berita Lain", callback_data="news_next")
-    )
-    idx_num = state["current_idx"] + 1
-    msg = f"📰 *KANDIDAT BERITA #{idx_num}*\n\n*{art.title}*\n\n🔗 {art.link}"
-    safe_send_message(TELEGRAM_CHAT_ID, msg, reply_markup=markup)
+    if state["current_idx"] < len(state["articles"]):
+        art = state["articles"][state["current_idx"]]
+        state["article"] = art
+        markup.row(
+            InlineKeyboardButton("✅ Pilih Berita Ini", callback_data="news_accept"),
+            InlineKeyboardButton("🔄 Pilih Berita Lain", callback_data="news_next")
+        )
+        markup.add(InlineKeyboardButton("✍️ Input / Upload Teks Berita Sendiri", callback_data="news_custom_text"))
+        idx_num = state["current_idx"] + 1
+        msg = f"📰 *KANDIDAT BERITA #{idx_num}*\n\n*{art.title}*\n\n🔗 {art.link}"
+        safe_send_message(TELEGRAM_CHAT_ID, msg, reply_markup=markup)
+    else:
+        markup.add(InlineKeyboardButton("✍️ Input / Upload Teks Berita Sendiri", callback_data="news_custom_text"))
+        markup.add(InlineKeyboardButton("❌ Tutup Sesi", callback_data="lt_finish"))
+        safe_send_message(TELEGRAM_CHAT_ID, "⚠️ Semua kandidat berita otomatis sudah ditampilkan. Anda bisa memasukkan teks berita sendiri atau menutup sesi.", reply_markup=markup)
+
+def process_custom_news_text(raw_text):
+    """Memproses teks berita yang diinput/diupload manual oleh user"""
+    clean_raw = raw_text.strip()
+    first_line = clean_raw.splitlines()[0].strip()[:120]
+    state["article"] = CustomArticle(title=first_line, summary=clean_raw[:500], link="")
+    state["full_article_text"] = clean_raw[:3500]
+    state["cta_choice"] = "otomatis"
+    state["is_ai_art"] = False
+    state["custom_cover_source"] = ""
+    state["in_last_touch"] = False
+    state["title_changed_in_lt"] = False
+    state["music_gen_count"] = 0
+
+    state["converter_data"] = generate_converter_content(state["article"])
+    state["selected_title"] = state["converter_data"]["opsi_judul"][0]
+    state["bold_phrase"] = ""
+    state["cover_style"] = "1"
+
+    # Cari gambar pendukung dari judul hasil konversi, atau fallback ke Nano Banana
+    kw_search = state["converter_data"].get("judul") or state["converter_data"].get("kata_kunci_utama", "pendakian gunung")
+    if not search_bing_fallback_image(kw_search):
+        generate_nano_banana_art(state["converter_data"].get("kata_kunci_utama", "pendaki gunung"))
+
+    cover_path = create_converter_cover()
+    send_cover_preview(cover_path)
 
 def send_cover_preview(cover_path):
     mood_raw = state["converter_data"].get("mood_musik") or "chill"
@@ -1547,7 +1573,8 @@ def send_cover_preview(cover_path):
     cur_style_name = COVER_STYLES.get(str(state.get("cover_style", "1")), "Format 1")
 
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ Kunci Cover Ini & Lanjut", callback_data="cover_keep"))
+    btn_keep_label = "✅ Terapkan & Kembali ke Paket Final" if state["in_last_touch"] else "✅ Kunci Cover Ini & Lanjut"
+    markup.add(InlineKeyboardButton(btn_keep_label, callback_data="cover_keep"))
     markup.add(InlineKeyboardButton("🎨 Ganti Format Tata Letak Cover (5 Desain)", callback_data="cover_style_menu"))
     markup.add(InlineKeyboardButton("🍌 Generate Ilustrasi dengan Nano Banana", callback_data="cover_nano"))
     markup.add(InlineKeyboardButton("📤 Upload Foto Cover Sendiri", callback_data="cover_upload"))
@@ -1606,8 +1633,9 @@ def send_bold_options():
 def send_caption_review():
     cap = build_full_article_text()
     markup = InlineKeyboardMarkup()
+    btn_keep_label = "✅ Terapkan & Kembali ke Paket Final" if state["in_last_touch"] else "✅ Kunci Caption Ini"
     markup.row(
-        InlineKeyboardButton("✅ Kunci Caption Ini", callback_data="cap_keep"),
+        InlineKeyboardButton(btn_keep_label, callback_data="cap_keep"),
         InlineKeyboardButton("🔄 Tulis Ulang Caption", callback_data="cap_regen")
     )
     markup.row(
@@ -1662,6 +1690,25 @@ def generate_and_send_music_preview(force_new=False):
     bgm_file = prepare_mood_audio(mood=mood_str, duration=6, force_new=force_new)
     send_music_preview_menu(bgm_file)
 
+def finish_bold_step_and_route(status_caption):
+    new_cov = create_converter_cover()
+    if state["in_last_touch"]:
+        if state.get("title_changed_in_lt"):
+            safe_send_message(TELEGRAM_CHAT_ID, "⚙️ *Judul diperbarui! Merender ulang video agar teks overlay ikut sinkron...*")
+            state["title_changed_in_lt"] = False
+            mp4 = render_final_video(
+                mode=state["video_mode"],
+                add_instrumental=state["last_add_bgm"],
+                bgm_override_path=state.get("approved_bgm_path")
+            )
+            send_final_package(mp4)
+        else:
+            send_final_package(state["last_mp4_path"])
+    else:
+        with open(new_cov, "rb") as ph:
+            bot.send_photo(TELEGRAM_CHAT_ID, ph, caption=status_caption, parse_mode="Markdown")
+        send_caption_review()
+
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
     try:
@@ -1670,6 +1717,18 @@ def handle_callbacks(call):
             state["current_idx"] += 1
             bot.answer_callback_query(call.id, "Mencari berita lain...")
             send_news_candidate()
+
+        elif data == "news_custom_text":
+            reset_waiting_flags()
+            state["waiting_for_custom_news"] = True
+            bot.answer_callback_query(call.id, "Silakan kirim teks berita...")
+            safe_send_message(
+                TELEGRAM_CHAT_ID,
+                "✍️ *INPUT TEKS BERITA SENDIRI*\n\n"
+                "Silakan *copy-paste teks berita* langsung ke chat ini (atau kirim file `.txt`).\n"
+                "💡 _Tips: Cantumkan juga nama media sumbernya di dalam teks agar kredit otomatis akurat._"
+            )
+
         elif data == "news_accept":
             bot.answer_callback_query(call.id, "Memproses artikel penuh...")
             safe_send_message(TELEGRAM_CHAT_ID, "⏳ Mengekstrak isi artikel berita lengkap & menyusun draf CampersMagz...")
@@ -1679,6 +1738,8 @@ def handle_callbacks(call):
             state["selected_title"] = state["converter_data"]["opsi_judul"][0]
             state["bold_phrase"] = ""
             state["cover_style"] = "1"
+            state["in_last_touch"] = False
+            state["title_changed_in_lt"] = False
             state["music_gen_count"] = 0
             cover_path = create_converter_cover()
             send_cover_preview(cover_path)
@@ -1717,7 +1778,9 @@ def handle_callbacks(call):
                     f"⚠️ *Nano Banana tidak dapat membuat gambar:*\n`{msg_detail}`\n\n"
                     "💡 *Solusi:* Silakan klik tombol *Upload Foto Cover Sendiri* di atas."
                 )
+
         elif data == "cover_upload":
+            reset_waiting_flags()
             state["waiting_for_cover_upload"] = True
             bot.answer_callback_query(call.id, "Silakan upload foto...")
             safe_send_message(
@@ -1725,12 +1788,26 @@ def handle_callbacks(call):
                 "📤 *Silakan kirim/upload FOTO untuk cover sekarang.*\n\n"
                 "💡 *PENTING:* Tuliskan sumber foto pada kolom *Caption* saat mengirim foto (contoh: `instagram/@pendaki_lawu` atau `kompas.com`)."
             )
+
         elif data == "cover_keep":
             bot.answer_callback_query(call.id, "Cover dikunci!")
-            send_title_options()
+            if state["in_last_touch"]:
+                if state["video_mode"] == "pan_image":
+                    safe_send_message(TELEGRAM_CHAT_ID, "⚙️ *Cover diperbarui! Merender ulang video Pan agar sinkron...*")
+                    mp4 = render_final_video(
+                        mode="pan_image",
+                        add_instrumental=state["last_add_bgm"],
+                        bgm_override_path=state.get("approved_bgm_path")
+                    )
+                    send_final_package(mp4)
+                else:
+                    send_final_package(state["last_mp4_path"])
+            else:
+                send_title_options()
 
         elif data.startswith("title_"):
             if data == "title_custom":
+                reset_waiting_flags()
                 state["waiting_for_custom_title"] = True
                 bot.answer_callback_query(call.id, "Tulis judul Anda...")
                 safe_send_message(
@@ -1740,44 +1817,35 @@ def handle_callbacks(call):
             else:
                 idx = int(data.split("_")[1])
                 state["selected_title"] = state["converter_data"]["opsi_judul"][idx]
+                if state["in_last_touch"]:
+                    state["title_changed_in_lt"] = True
                 bot.answer_callback_query(call.id, "Judul dipilih!")
                 send_bold_options()
 
         elif data == "bold_none":
             state["bold_phrase"] = ""
             bot.answer_callback_query(call.id, "Semua reguler diterapkan!")
-            new_cov = create_converter_cover()
-            with open(new_cov, "rb") as ph:
-                bot.send_photo(TELEGRAM_CHAT_ID, ph, caption="✅ *Tampilan Cover Terbaru (Semua Reguler)*", parse_mode="Markdown")
-            send_caption_review()
+            finish_bold_step_and_route("✅ *Tampilan Cover Terbaru (Semua Reguler)*")
 
         elif data == "bold_ai":
             state["bold_phrase"] = state["converter_data"].get("frasa_tebal", "")
             bot.answer_callback_query(call.id, "Bold AI diterapkan!")
-            new_cov = create_converter_cover()
-            with open(new_cov, "rb") as ph:
-                bot.send_photo(TELEGRAM_CHAT_ID, ph, caption="✅ *Tampilan Cover Terbaru (Bold Rekomendasi AI)*", parse_mode="Markdown")
-            send_caption_review()
+            finish_bold_step_and_route("✅ *Tampilan Cover Terbaru (Bold Rekomendasi AI)*")
 
         elif data == "bold_first2":
             words_all = state["selected_title"].split()
             state["bold_phrase"] = " ".join(words_all[:2])
             bot.answer_callback_query(call.id, "2 kata awal ditebalkan!")
-            new_cov = create_converter_cover()
-            with open(new_cov, "rb") as ph:
-                bot.send_photo(TELEGRAM_CHAT_ID, ph, caption="✅ *Tampilan Cover Terbaru (2 Kata Awal Tebal)*", parse_mode="Markdown")
-            send_caption_review()
+            finish_bold_step_and_route("✅ *Tampilan Cover Terbaru (2 Kata Awal Tebal)*")
 
         elif data == "bold_line2":
             lines, _ = format_cover_headline_lines(state["selected_title"], max_w=885)
             state["bold_phrase"] = lines[1] if len(lines) > 1 else lines[0]
             bot.answer_callback_query(call.id, "Baris 2 ditebalkan!")
-            new_cov = create_converter_cover()
-            with open(new_cov, "rb") as ph:
-                bot.send_photo(TELEGRAM_CHAT_ID, ph, caption="✅ *Tampilan Cover Terbaru (Baris ke-2 Tebal)*", parse_mode="Markdown")
-            send_caption_review()
+            finish_bold_step_and_route("✅ *Tampilan Cover Terbaru (Baris ke-2 Tebal)*")
 
         elif data == "bold_custom":
+            reset_waiting_flags()
             state["waiting_for_custom_bold"] = True
             bot.answer_callback_query(call.id, "Ketik kata tebal...")
             safe_send_message(
@@ -1804,12 +1872,15 @@ def handle_callbacks(call):
 
         elif data == "cap_keep":
             bot.answer_callback_query(call.id, "Caption dikunci!")
-            markup = InlineKeyboardMarkup()
-            markup.row(
-                InlineKeyboardButton("🎞️ Tidak Upload Video (Pan 6s)", callback_data="vid_no_upload"),
-                InlineKeyboardButton("📤 Upload Video (Auto 6s)", callback_data="vid_upload")
-            )
-            safe_send_message(TELEGRAM_CHAT_ID, "🎬 *PILIH OPSI PEMBUATAN VIDEO:*", reply_markup=markup)
+            if state["in_last_touch"]:
+                send_final_package(state["last_mp4_path"])
+            else:
+                markup = InlineKeyboardMarkup()
+                markup.row(
+                    InlineKeyboardButton("🎞️ Tidak Upload Video (Pan 6s)", callback_data="vid_no_upload"),
+                    InlineKeyboardButton("📤 Upload Video (Auto 6s)", callback_data="vid_upload")
+                )
+                safe_send_message(TELEGRAM_CHAT_ID, "🎬 *PILIH OPSI PEMBUATAN VIDEO:*", reply_markup=markup)
 
         elif data == "vid_no_upload":
             state["video_mode"] = "pan_image"
@@ -1818,6 +1889,7 @@ def handle_callbacks(call):
             generate_and_send_music_preview(force_new=False)
 
         elif data == "vid_upload":
+            reset_waiting_flags()
             state["waiting_for_video_upload"] = True
             state["video_mode"] = "user_video"
             bot.answer_callback_query(call.id, "Silakan upload video...")
@@ -1848,6 +1920,7 @@ def handle_callbacks(call):
             generate_and_send_music_preview(force_new=True)
 
         elif data == "music_upload_custom":
+            reset_waiting_flags()
             state["waiting_for_audio_upload"] = True
             bot.answer_callback_query(call.id, "Silakan kirim musik/video...")
             safe_send_message(
@@ -1871,16 +1944,72 @@ def handle_callbacks(call):
             mp4 = render_final_video(mode=v_mode, add_instrumental=False)
             send_final_package(mp4)
 
+        # === HANDLER MENU LAST TOUCH ===
+        elif data == "lt_title":
+            bot.answer_callback_query(call.id, "Ubah Judul...")
+            send_title_options()
+
+        elif data == "lt_bold":
+            state["title_changed_in_lt"] = False
+            bot.answer_callback_query(call.id, "Ubah Gaya Bold...")
+            send_bold_options()
+
+        elif data == "lt_cover_style":
+            bot.answer_callback_query(call.id, "Ubah Format Cover...")
+            send_cover_style_options()
+
+        elif data == "lt_cover_photo":
+            bot.answer_callback_query(call.id, "Ubah Foto Cover...")
+            send_cover_preview(state["final_cover_img"])
+
+        elif data == "lt_caption":
+            bot.answer_callback_query(call.id, "Edit Caption / CTA...")
+            send_caption_review()
+
+        elif data == "lt_music":
+            bot.answer_callback_query(call.id, "Ganti Musik...")
+            safe_send_message(TELEGRAM_CHAT_ID, "🎼 *Menyiapkan variasi musik instrumental baru...*")
+            generate_and_send_music_preview(force_new=True)
+
+        elif data == "lt_video":
+            bot.answer_callback_query(call.id, "Ganti Video...")
+            markup = InlineKeyboardMarkup()
+            markup.row(
+                InlineKeyboardButton("🎞️ Tidak Upload Video (Pan 6s)", callback_data="vid_no_upload"),
+                InlineKeyboardButton("📤 Upload Video (Auto 6s)", callback_data="vid_upload")
+            )
+            safe_send_message(TELEGRAM_CHAT_ID, "🎬 *PILIH OPSI VIDEO BARU:*", reply_markup=markup)
+
+        elif data == "lt_finish":
+            bot.answer_callback_query(call.id, "Sesi ditutup!")
+            safe_send_message(TELEGRAM_CHAT_ID, "🎉 *Selesai!* Sesi ditutup dan GitHub Action dihentikan dengan aman.")
+            bot.stop_polling()
+
     except Exception as e:
         print(f"Callback error: {e}")
         safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Terjadi kendala teknis: {e}", parse_mode=None)
 
 @bot.message_handler(content_types=["text"])
 def handle_user_text_inputs(message):
+    if state.get("waiting_for_custom_news"):
+        raw_news = message.text.strip()
+        if len(raw_news) < 30:
+            safe_send_message(TELEGRAM_CHAT_ID, "⚠️ Teks berita terlalu singkat. Silakan kirimkan isi berita yang lebih lengkap.")
+            return
+        state["waiting_for_custom_news"] = False
+        safe_send_message(TELEGRAM_CHAT_ID, "⏳ *Teks berita diterima!* Sedang mengonversi sesuai standar CampersMagz & menyiapkan cover...")
+        try:
+            process_custom_news_text(raw_news)
+        except Exception as e:
+            safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal memproses teks berita: {e}", parse_mode=None)
+        return
+
     if state["waiting_for_custom_title"]:
         user_title = message.text.strip()
         state["selected_title"] = user_title
         state["waiting_for_custom_title"] = False
+        if state["in_last_touch"]:
+            state["title_changed_in_lt"] = True
         safe_send_message(TELEGRAM_CHAT_ID, f"✅ *Judul ditetapkan:* `{user_title}`")
         send_bold_options()
         return
@@ -1889,10 +2018,7 @@ def handle_user_text_inputs(message):
         user_bold = message.text.strip()
         state["bold_phrase"] = user_bold
         state["waiting_for_custom_bold"] = False
-        new_cov = create_converter_cover()
-        with open(new_cov, "rb") as ph:
-            bot.send_photo(TELEGRAM_CHAT_ID, ph, caption=f"✅ Cover Diperbarui: Kata '{user_bold}' berhasil ditebalkan!")
-        send_caption_review()
+        finish_bold_step_and_route(f"✅ Cover Diperbarui: Kata '{user_bold}' berhasil ditebalkan!")
         return
 
 @bot.message_handler(content_types=["photo"])
@@ -1951,7 +2077,24 @@ def handle_user_custom_audio(message):
 
 @bot.message_handler(content_types=["video", "document"])
 def handle_user_video(message):
-    # Jika user sedang di tahap upload musik custom dan mengirim video Reels untuk diambil suaranya
+    # 1. Jika user mengirim file .txt saat menunggu teks berita manual
+    if state.get("waiting_for_custom_news") and message.document:
+        try:
+            f_name = (message.document.file_name or "").lower()
+            if f_name.endswith(".txt") or (message.document.mime_type or "").startswith("text/"):
+                f_info = bot.get_file(message.document.file_id)
+                file_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{f_info.file_path}"
+                r = requests.get(file_url, timeout=30)
+                raw_news = r.content.decode("utf-8", errors="ignore").strip()
+                state["waiting_for_custom_news"] = False
+                safe_send_message(TELEGRAM_CHAT_ID, "⏳ *File teks berita diterima!* Sedang mengonversi sesuai standar CampersMagz...")
+                process_custom_news_text(raw_news)
+                return
+        except Exception as e:
+            safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal membaca file teks: {e}", parse_mode=None)
+            return
+
+    # 2. Jika user sedang di tahap upload musik custom dan mengirim video Reels untuk diambil suaranya
     if state.get("waiting_for_audio_upload"):
         try:
             vid_obj = message.video or message.document
@@ -1976,6 +2119,7 @@ def handle_user_video(message):
             safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal mengekstrak audio dari video: {e}", parse_mode=None)
             return
 
+    # 3. Jika user sedang upload video untuk konten Reels
     if not state["waiting_for_video_upload"]:
         return
     try:
@@ -2028,6 +2172,9 @@ def handle_user_video(message):
         )
 
 def send_final_package(mp4_path):
+    state["in_last_touch"] = True
+    state["last_mp4_path"] = mp4_path
+
     full_text = build_full_article_text()
     judul_unicode = to_unicode_bold(state["selected_title"].strip())
     with open(state["final_cover_img"], "rb") as cov:
@@ -2039,8 +2186,31 @@ def send_final_package(mp4_path):
         bot.send_video(TELEGRAM_CHAT_ID, vid, caption=v_cap)
 
     bot.send_message(TELEGRAM_CHAT_ID, f"📝 CAPTION SIAP POSTING (TINGGAL SALIN):\n\n{full_text}")
-    safe_send_message(TELEGRAM_CHAT_ID, "🎉 *Selesai!* Seluruh paket berita CampersMagz sudah siap diposting.")
-    bot.stop_polling()
+
+    # Panel Last Touch: memungkinkan revisi komponen mana pun sebelum sesi ditutup
+    markup = InlineKeyboardMarkup()
+    markup.row(
+        InlineKeyboardButton("✏️ Ganti Judul", callback_data="lt_title"),
+        InlineKeyboardButton("🔠 Ganti Gaya Bold", callback_data="lt_bold")
+    )
+    markup.row(
+        InlineKeyboardButton("📐 Format Cover (5)", callback_data="lt_cover_style"),
+        InlineKeyboardButton("🖼️ Ganti Foto Cover", callback_data="lt_cover_photo")
+    )
+    markup.row(
+        InlineKeyboardButton("📝 Edit Caption / CTA", callback_data="lt_caption"),
+        InlineKeyboardButton("🎵 Ganti Musik", callback_data="lt_music")
+    )
+    markup.add(InlineKeyboardButton("🎬 Ganti Video (Pan / Upload Baru)", callback_data="lt_video"))
+    markup.add(InlineKeyboardButton("✅ Selesai & Tutup Sesi", callback_data="lt_finish"))
+
+    safe_send_message(
+        TELEGRAM_CHAT_ID,
+        "✨ *LAST TOUCH — PAKET BERITA SIAP UPLOAD*\n\n"
+        "Cek kembali Cover, Video, dan Caption di atas. Jika ada bagian yang ingin direvisi, pilih tombol di bawah ini.\n"
+        "Jika sudah beres semua, tekan *Selesai & Tutup Sesi* untuk menghentikan Action.",
+        reply_markup=markup
+    )
 
 if __name__ == "__main__":
     fetch_articles()
