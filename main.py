@@ -275,6 +275,7 @@ def resolve_google_news_url(google_url):
     # 2. Coba ambil parameter data-p dari halaman artikel Google News lalu panggil batchexecute
     try:
         sess = requests.Session()
+        sess.cookies.set("SOCS", "CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg", domain=".google.com")
         r = sess.get(google_url, headers=headers, timeout=10, allow_redirects=True)
         if "google.com" not in r.url:
             return r.url
@@ -309,9 +310,13 @@ def resolve_google_news_url(google_url):
 
     return google_url
 
-def download_and_save_image(img_url, out_path, headers, min_w=250, min_h=150):
+def download_and_save_image(img_url, out_path, headers=None, min_w=250, min_h=150):
+    req_headers = dict(headers or {})
+    req_headers.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+    # Hindari AVIF karena Pillow tanpa plugin avif akan gagal membukanya
+    req_headers["Accept"] = "image/webp,image/jpeg,image/png,*/*;q=0.8"
     try:
-        r = requests.get(img_url, headers=headers, timeout=12)
+        r = requests.get(img_url, headers=req_headers, timeout=12)
         if r.status_code != 200 or not r.content:
             return False
         ctype = r.headers.get("Content-Type", "").lower()
@@ -321,6 +326,71 @@ def download_and_save_image(img_url, out_path, headers, min_w=250, min_h=150):
         if img.width >= min_w and img.height >= min_h:
             img.save(out_path)
             return True
+    except Exception:
+        pass
+    return False
+
+def search_wikimedia_fallback_image(query_text):
+    """Fallback bebas blokir/CAPTCHA via Wikipedia Indonesia & Wikimedia Commons (khususnya foto gunung)."""
+    headers = {"User-Agent": "CampersMagzBot/1.0 (https://instagram.com/campersmagz)"}
+    clean_q = re.sub(r"[^\w\s]", " ", query_text).strip()
+    m_gunung = re.search(r"(?:gunung\s+)?([A-Za-z]+)", clean_q, re.IGNORECASE)
+    search_terms = [clean_q]
+    if "gunung" in clean_q.lower():
+        m_g = re.search(r"gunung\s+([A-Za-z0-9\-]+)", clean_q, re.IGNORECASE)
+        if m_g:
+            search_terms.insert(0, f"Gunung {m_g.group(1)}")
+
+    # 1. Cek Wikipedia Indonesia PageImages
+    for term in search_terms[:2]:
+        try:
+            wp_url = "https://id.wikipedia.org/w/api.php"
+            params = {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": term,
+                "gsrlimit": 3,
+                "prop": "pageimages",
+                "pithumbsize": 1200,
+                "format": "json"
+            }
+            r = requests.get(wp_url, params=params, headers=headers, timeout=10)
+            if r.status_code == 200:
+                pages = r.json().get("query", {}).get("pages", {})
+                for p in pages.values():
+                    thumb = p.get("thumbnail", {}).get("source")
+                    if thumb and download_and_save_image(thumb, state["cover_source_img"], headers, min_w=350, min_h=200):
+                        state["has_cover_photo"] = True
+                        state["cover_photo_status"] = "Wikimedia / Wikipedia"
+                        return True
+        except Exception:
+            pass
+
+    # 2. Cek Wikimedia Commons langsung
+    try:
+        cm_url = "https://commons.wikimedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": 6,
+            "gsrsearch": f"{search_terms[0]} filetype:bitmap",
+            "gsrlimit": 5,
+            "prop": "imageinfo",
+            "iiprop": "url|size",
+            "iiurlwidth": 1200,
+            "format": "json"
+        }
+        r = requests.get(cm_url, params=params, headers=headers, timeout=10)
+        if r.status_code == 200:
+            pages = r.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                infos = p.get("imageinfo", [])
+                if infos:
+                    img_u = infos[0].get("thumburl") or infos[0].get("url")
+                    if img_u and download_and_save_image(img_u, state["cover_source_img"], headers, min_w=350, min_h=200):
+                        state["has_cover_photo"] = True
+                        state["cover_photo_status"] = "Wikimedia Commons"
+                        return True
     except Exception:
         pass
     return False
@@ -389,8 +459,12 @@ def scrape_full_article_and_image(article_entry):
                     if u and not u.startswith("data:"):
                         candidate_imgs.append(urllib.parse.urljoin(real_url, u.strip()))
 
+            img_headers = {
+                "User-Agent": headers["User-Agent"],
+                "Referer": real_url
+            }
             for img_url in candidate_imgs:
-                if download_and_save_image(img_url, state["cover_source_img"], headers, min_w=250, min_h=150):
+                if download_and_save_image(img_url, state["cover_source_img"], img_headers, min_w=250, min_h=150):
                     img_saved = True
                     state["has_cover_photo"] = True
                     state["cover_photo_status"] = "Foto Asli Artikel"
@@ -401,6 +475,10 @@ def scrape_full_article_and_image(article_entry):
     if not img_saved:
         clean_title = article_entry.title.rsplit("-", 1)[0].strip()
         img_saved = search_bing_fallback_image(clean_title)
+
+    if not img_saved:
+        clean_title = article_entry.title.rsplit("-", 1)[0].strip()
+        img_saved = search_wikimedia_fallback_image(clean_title)
 
     if not img_saved:
         clean_title = article_entry.title.rsplit("-", 1)[0].strip()
@@ -1690,8 +1768,9 @@ def process_custom_news_text(raw_text, auto_mode=True):
 
     kw_search = state["converter_data"].get("judul") or state["converter_data"].get("kata_kunci_utama", "pendakian gunung")
     if not search_bing_fallback_image(kw_search):
-        ok, msg = generate_nano_banana_art(state["converter_data"].get("kata_kunci_utama", "pendaki gunung"))
-        state["cover_photo_status"] = f"AI Nano Banana ({msg})" if ok else f"Gagal ambil foto ({msg})"
+        if not search_wikimedia_fallback_image(kw_search):
+            ok, msg = generate_nano_banana_art(state["converter_data"].get("kata_kunci_utama", "pendaki gunung"))
+            state["cover_photo_status"] = f"AI Nano Banana ({msg})" if ok else f"Gagal ambil foto ({msg})"
 
     if auto_mode:
         finalize_auto_pipeline()
