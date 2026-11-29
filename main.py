@@ -1,7 +1,6 @@
 import os
 import json
 import re
-import math
 import wave
 import struct
 import random
@@ -66,6 +65,8 @@ state = {
     "cover_source_img": "source_img.jpg",
     "bg_illustration_img": "bg_illus.jpg",
     "final_cover_img": "final_cover.png",
+    "has_cover_photo": False,
+    "cover_photo_status": "",
     "waiting_for_custom_news": False,
     "waiting_for_cover_upload": False,
     "waiting_for_video_upload": False,
@@ -93,6 +94,20 @@ def reset_waiting_flags():
     state["waiting_for_audio_upload"] = False
     state["waiting_for_custom_title"] = False
     state["waiting_for_custom_bold"] = False
+
+def clear_temp_media():
+    """Hapus gambar sisa berita sebelumnya agar tidak tertukar saat gagal scrape."""
+    for p in [state["cover_source_img"], state["bg_illustration_img"], state["final_cover_img"]]:
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    state["has_cover_photo"] = False
+    state["cover_photo_status"] = ""
+    state["is_ai_art"] = False
+    state["custom_cover_source"] = ""
+    state["approved_bgm_path"] = None
 
 def safe_send_message(chat_id, text, reply_markup=None, parse_mode="Markdown"):
     try:
@@ -237,59 +252,105 @@ def fetch_articles():
     state["current_idx"] = 0
 
 def resolve_google_news_url(google_url):
+    """Mengurai URL Google News RSS (termasuk format baru batchexecute Fbv4je & protobuf)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
+    }
+
+    # 1. Coba decode base64 protobuf lama (CBM...)
     try:
-        if "articles/CBM" in google_url:
+        if "articles/" in google_url:
             token = google_url.split("articles/")[1].split("?")[0]
             padded = token + "=" * (-len(token) % 4)
             decoded = base64.urlsafe_b64decode(padded)
             m = re.search(rb'https?://[^\x00-\x1f\x7f-\xff]+', decoded)
             if m:
-                return m.group(0).decode("utf-8", errors="ignore")
-    except:
+                cand = m.group(0).decode("utf-8", errors="ignore")
+                if "news.google.com" not in cand:
+                    return cand
+    except Exception:
         pass
+
+    # 2. Coba ambil parameter data-p dari halaman artikel Google News lalu panggil batchexecute
     try:
-        h = {"User-Agent": "Mozilla/5.0 Chrome/124.0.0.0"}
-        r = requests.get(google_url, headers=h, timeout=8, allow_redirects=True)
+        sess = requests.Session()
+        r = sess.get(google_url, headers=headers, timeout=10, allow_redirects=True)
         if "google.com" not in r.url:
             return r.url
-        m = re.search(r'data-n-au="([^"]+)"', r.text)
-        if m:
-            return m.group(1)
-    except:
-        pass
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        c_wiz = soup.select_one("c-wiz[data-p]")
+        if c_wiz and c_wiz.get("data-p"):
+            data_p = c_wiz["data-p"]
+            obj = json.loads(data_p.replace("%.@.", '["garturlreq",'))
+            payload_inner = json.dumps(obj[:-6] + obj[-2:])
+            f_req = json.dumps([[["Fbv4je", payload_inner, None, "generic"]]])
+            batch_res = sess.post(
+                "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                    "User-Agent": headers["User-Agent"],
+                    "Referer": "https://news.google.com/"
+                },
+                data={"f.req": f_req},
+                timeout=10
+            )
+            if batch_res.status_code == 200:
+                m_url = re.search(r'"garturlres","(https?://[^"]+)"', batch_res.text)
+                if m_url:
+                    return m_url.group(1).replace("\\u003d", "=").replace("\\u0026", "&")
+
+        m_au = re.search(r'data-n-au="([^"]+)"', r.text)
+        if m_au:
+            return m_au.group(1)
+    except Exception as e:
+        print(f"Resolve Google News URL error: {e}")
+
     return google_url
+
+def download_and_save_image(img_url, out_path, headers, min_w=250, min_h=150):
+    try:
+        r = requests.get(img_url, headers=headers, timeout=12)
+        if r.status_code != 200 or not r.content:
+            return False
+        ctype = r.headers.get("Content-Type", "").lower()
+        if "text/html" in ctype or "application/json" in ctype:
+            return False
+        img = Image.open(BytesIO(r.content)).convert("RGB")
+        if img.width >= min_w and img.height >= min_h:
+            img.save(out_path)
+            return True
+    except Exception:
+        pass
+    return False
 
 def search_bing_fallback_image(query_text):
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        "Referer": "https://www.google.com/"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://www.bing.com/"
     }
     try:
         q_str = urllib.parse.quote(query_text + " gunung pendakian")
         bing_url = f"https://www.bing.com/images/search?q={q_str}&form=HDRSC2"
         r = requests.get(bing_url, headers=headers, timeout=10)
         img_urls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', r.text)
-        for cand in img_urls[:6]:
-            if any(b in cand.lower() for b in ["freepik", "vector", "icon"]):
+        for cand in img_urls[:8]:
+            if any(b in cand.lower() for b in ["freepik", "vector", "icon", "shutterstock", "istockphoto"]):
                 continue
-            try:
-                c_data = requests.get(cand, headers=headers, timeout=8).content
-                c_img = Image.open(BytesIO(c_data)).convert("RGB")
-                if c_img.width >= 350 and c_img.height >= 220:
-                    c_img.save(state["cover_source_img"])
-                    return True
-            except:
-                continue
-    except:
+            if download_and_save_image(cand, state["cover_source_img"], headers, min_w=350, min_h=220):
+                state["has_cover_photo"] = True
+                state["cover_photo_status"] = "Bing Image"
+                return True
+    except Exception:
         pass
     return False
 
 def scrape_full_article_and_image(article_entry):
-    state["is_ai_art"] = False
-    state["custom_cover_source"] = ""
+    clear_temp_media()
     state["full_article_text"] = ""
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
         "Referer": "https://www.google.com/"
     }
 
@@ -299,6 +360,7 @@ def scrape_full_article_and_image(article_entry):
     if real_url and "news.google.com" not in real_url:
         try:
             resp = requests.get(real_url, headers=headers, timeout=14)
+            resp.encoding = resp.apparent_encoding or "utf-8"
             soup = BeautifulSoup(resp.text, "html.parser")
 
             for junk in soup(["script", "style", "nav", "footer", "header", "aside", "form", "iframe"]):
@@ -311,29 +373,28 @@ def scrape_full_article_and_image(article_entry):
                     paragraphs.append(txt)
 
             if paragraphs:
-                state["full_article_text"] = "\n".join(paragraphs)[:3500]
+                state["full_article_text"] = "\n".join(paragraphs)[:4000]
 
-            img_url = None
+            candidate_imgs = []
             for prop in ["og:image", "twitter:image", "image"]:
                 tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
                 if tag and tag.get("content"):
-                    if "googleusercontent" not in tag.get("content", ""):
-                        img_url = tag["content"]
-                        break
-            if not img_url:
-                for sel in [".photo img", ".read__content img", "article img", "figure img"]:
-                    el = soup.select_one(sel)
-                    if el and (el.get("src") or el.get("data-src")):
-                        img_url = el.get("src") or el.get("data-src")
-                        break
-            if img_url:
-                if img_url.startswith("//"):
-                    img_url = "https:" + img_url
-                img_data = requests.get(img_url, headers=headers, timeout=12).content
-                img = Image.open(BytesIO(img_data)).convert("RGB")
-                if img.width >= 250:
-                    img.save(state["cover_source_img"])
+                    u = tag["content"].strip()
+                    if "googleusercontent" not in u and "logo" not in u.lower():
+                        candidate_imgs.append(urllib.parse.urljoin(real_url, u))
+
+            for sel in [".photo img", ".read__content img", "article img", "figure img", "main img"]:
+                for el in soup.select(sel)[:3]:
+                    u = el.get("src") or el.get("data-src") or el.get("data-original")
+                    if u and not u.startswith("data:"):
+                        candidate_imgs.append(urllib.parse.urljoin(real_url, u.strip()))
+
+            for img_url in candidate_imgs:
+                if download_and_save_image(img_url, state["cover_source_img"], headers, min_w=250, min_h=150):
                     img_saved = True
+                    state["has_cover_photo"] = True
+                    state["cover_photo_status"] = "Foto Asli Artikel"
+                    break
         except Exception as e:
             print(f"Scrape artikel error: {e}")
 
@@ -343,9 +404,15 @@ def scrape_full_article_and_image(article_entry):
 
     if not img_saved:
         clean_title = article_entry.title.rsplit("-", 1)[0].strip()
-        generate_nano_banana_art(clean_title)
+        ok, msg = generate_nano_banana_art(clean_title)
+        if ok:
+            state["has_cover_photo"] = True
+            state["cover_photo_status"] = f"AI Nano Banana ({msg})"
+        else:
+            state["has_cover_photo"] = False
+            state["cover_photo_status"] = f"Gagal ambil foto ({msg})"
 
-    return True
+    return state["has_cover_photo"]
 
 def generate_nano_banana_art(prompt_subject, save_path=None):
     target_path = save_path or state["cover_source_img"]
@@ -354,7 +421,7 @@ def generate_nano_banana_art(prompt_subject, save_path=None):
         state["custom_cover_source"] = "gemini"
 
     if not GEMINI_API_KEY:
-        return False, "GEMINI_API_KEY belum disetel di Secrets GitHub!"
+        return False, "GEMINI_API_KEY belum disetel!"
 
     if state["cover_style"] == "4":
         prompt = (
@@ -371,6 +438,31 @@ def generate_nano_banana_art(prompt_subject, save_path=None):
         )
 
     errors = []
+    # Model Gemini Image terbaru dulu
+    for img_model in ["gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"]:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{img_model}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
+            }
+            r = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=40)
+            if r.status_code == 200:
+                candidates = r.json().get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    for p in parts:
+                        inline = p.get("inlineData") or p.get("inline_data")
+                        if inline and "data" in inline:
+                            img = Image.open(BytesIO(base64.b64decode(inline["data"]))).convert("RGB")
+                            img.save(target_path)
+                            if not save_path:
+                                state["has_cover_photo"] = True
+                            return True, f"Sukses via {img_model}"
+            errors.append(f"{img_model}({r.status_code})")
+        except Exception as e:
+            errors.append(f"{img_model}Err({str(e)[:30]})")
+
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={GEMINI_API_KEY}"
         payload = {
@@ -384,31 +476,12 @@ def generate_nano_banana_art(prompt_subject, save_path=None):
                 b64_data = predictions[0]["bytesBase64Encoded"]
                 img = Image.open(BytesIO(base64.b64decode(b64_data))).convert("RGB")
                 img.save(target_path)
+                if not save_path:
+                    state["has_cover_photo"] = True
                 return True, "Sukses via Imagen 3"
         errors.append(f"Imagen3({r.status_code})")
     except Exception as e:
         errors.append(f"Imagen3Err({str(e)[:30]})")
-
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key={GEMINI_API_KEY}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
-        }
-        r = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=35)
-        if r.status_code == 200:
-            candidates = r.json().get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                for p in parts:
-                    inline = p.get("inlineData") or p.get("inline_data")
-                    if inline and "data" in inline:
-                        img = Image.open(BytesIO(base64.b64decode(inline["data"]))).convert("RGB")
-                        img.save(target_path)
-                        return True, "Sukses via Gemini 2.5 Flash Image"
-        errors.append(f"GeminiImage({r.status_code})")
-    except Exception as e:
-        errors.append(f"GeminiImageErr({str(e)[:30]})")
 
     return False, " | ".join(errors)
 
@@ -469,14 +542,14 @@ def sanitize_campersmagz_text(text: str) -> str:
         (r"\bDikarenakan\b", "Karena"),
         (r"\bsenantiasa\b", "selalu"),
         (r"\bSenantiasa\b", "Selalu"),
-        (r"^Dilansir dari [^,]+,\s*", ""),
-        (r"^Berdasarkan informasi yang dihimpun,\s*", ""),
-        (r"^Diketahui bahwa\s*", ""),
+        (r"^(?:Dilansir dari|Berdasarkan informasi yang dihimpun|Diketahui bahwa|Sebagaimana diketahui|Halo sobat pendaki|Kabar duka datang dari)[^,\n]*,\s*", ""),
+        (r"^[\-\•\*]\s+", ""),
         (r"—", " - ")
     ]
     cleaned = text
     for pattern, repl in replacements:
-        cleaned = re.sub(pattern, repl, cleaned)
+        cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE | re.MULTILINE)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip()
 
 def extract_clean_json(raw_text):
@@ -512,43 +585,53 @@ def generate_converter_content(article):
     )
 
     mood_desc = (
-        "PILIH SALAH SATU SESUAI SUASANA BERITA: "
-        "'urgent' (Untuk berita orang hilang, SAR, pendaki tersesat, erupsi, kebakaran, pelanggaran berat/blacklist, cuaca ekstrem), "
-        "'somber' (Untuk berita pendaki meninggal dunia, duka cita, tragedi), "
-        "'upbeat' (Untuk berita jalur pendakian dibuka kembali, penyelamatan berhasil, prestasi, kabar positif), "
-        "'chill' (Untuk informasi regulasi umum, edukasi persiapan, tips peralatan, wisata alam)"
+        "PILIH SALAH SATU: 'urgent' (SAR/hilang/erupsi/cuaca ekstrem/pelanggaran), "
+        "'somber' (duka/meninggal/tragedi), 'upbeat' (jalur dibuka/berhasil selamat/prestasi), "
+        "'chill' (regulasi umum/edukasi/wisata alam)"
+    )
+    cover_style_desc = (
+        "PILIH SALAH SATU ANGKA '1'..'5': "
+        "'1' (Gamkonora: rata kiri + foto kotak, paling aman untuk berita umum & foto landscape), "
+        "'2' (Krincing: rata kiri + potret cutout oval, cocok jika fokus tokoh/pendaki), "
+        "'3' (Gula Merah: rata tengah + highlight, cocok untuk info regulasi/edukasi), "
+        "'4' (Sungai Qolbu: tanpa keyword gunung + tenda baris 1, cocok untuk suasana alam/kejadian jalur), "
+        "'5' (Tragedi Dukono: tanpa keyword gunung + tenda baris 2, khusus tragedi/erupsi/bencana besar)"
     )
 
     error_logs = []
 
     if GEMINI_API_KEY:
-        for gem_model in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
+        for gem_model in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}:generateContent?key={GEMINI_API_KEY}"
                 payload = {
                     "contents": [{"parts": [{"text": user_txt}]}],
                     "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                     "generationConfig": {
-                        "temperature": 0.3,
+                        "temperature": 0.25,
                         "responseMimeType": "application/json",
                         "responseSchema": {
                             "type": "OBJECT",
                             "properties": {
-                                "judul": {"type": "STRING"},
-                                "alternatif_judul": {"type": "ARRAY", "items": {"type": "STRING"}},
-                                "kata_kunci_utama": {"type": "STRING"},
-                                "frasa_tebal": {"type": "STRING"},
-                                "teras": {"type": "STRING"},
-                                "tubuh_berita": {"type": "STRING"},
-                                "penutup": {"type": "STRING"},
-                                "sumber": {"type": "STRING"},
-                                "mood_musik": {"type": "STRING", "description": mood_desc}
+                                "judul": {"type": "STRING", "description": "Judul utama maksimal 10-12 kata, Title Case, lugas, jujur, tanpa clickbait."},
+                                "alternatif_judul": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Tepat 5 alternatif judul dengan sudut pandang (hook) berbeda."},
+                                "kata_kunci_utama": {"type": "STRING", "description": "1-2 kata nama gunung atau topik utama TANPA kata 'Gunung'/'Gn.'."},
+                                "frasa_tebal": {"type": "STRING", "description": "2-3 kata kunci paling penting di dalam judul utama untuk ditebalkan di cover."},
+                                "teras": {"type": "STRING", "description": "Paragraf 1 (Lead): 1-2 kalimat padat langsung inti 5W1H, dilarang pakai sapaan pembuka."},
+                                "tubuh_berita": {"type": "STRING", "description": "Paragraf 2: Rangkaian fakta kronologi mengalir (bukan bullet point) + dampak nyata bagi pendaki."},
+                                "penutup": {"type": "STRING", "description": "Paragraf 3: 1-2 kalimat refleksi keselamatan hangat + ditutup TEPAT SATU kalimat CTA sesuai instruksi."},
+                                "sumber": {"type": "STRING", "description": "Nama media resmi asal berita secara bersih."},
+                                "mood_musik": {"type": "STRING", "description": mood_desc},
+                                "rekomendasi_format_cover": {"type": "STRING", "description": cover_style_desc}
                             },
-                            "required": ["judul", "alternatif_judul", "kata_kunci_utama", "frasa_tebal", "teras", "tubuh_berita", "penutup", "sumber", "mood_musik"]
+                            "required": [
+                                "judul", "alternatif_judul", "kata_kunci_utama", "frasa_tebal",
+                                "teras", "tubuh_berita", "penutup", "sumber", "mood_musik", "rekomendasi_format_cover"
+                            ]
                         }
                     }
                 }
-                r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=25)
+                r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=30)
                 if r.status_code == 200:
                     data = extract_clean_json(r.json()["candidates"][0]["content"]["parts"][0]["text"])
                     return finalize_converter_data(data, source_hint)
@@ -562,7 +645,7 @@ def generate_converter_content(article):
             groq_prompt = (
                 f"{SYSTEM_PROMPT}\n\nHasilkan output HANYA JSON murni dengan format:\n"
                 "{\n"
-                '  "judul": "Judul utama cover/caption maksimal 10 kata, Title Case, lugas, sopan, dan jujur.",\n'
+                '  "judul": "Judul utama cover/caption maksimal 10-12 kata, Title Case, lugas, sopan, dan jujur.",\n'
                 '  "alternatif_judul": ["Alternatif 1", "Alternatif 2", "Alternatif 3", "Alternatif 4", "Alternatif 5"],\n'
                 '  "kata_kunci_utama": "1-2 kata nama gunung/topik murni TANPA kata Gunung/Gn",\n'
                 '  "frasa_tebal": "2-3 kata kunci di dalam judul yang paling penting",\n'
@@ -570,7 +653,8 @@ def generate_converter_content(article):
                 '  "tubuh_berita": "Paragraf 2: Rincian fakta kronologi + dampak nyata bagi pendaki",\n'
                 '  "penutup": "Paragraf 3: Pesan keselamatan hangat + ditutup tepat SATU kalimat CTA",\n'
                 '  "sumber": "Nama media resmi sumber berita",\n'
-                f'  "mood_musik": "{mood_desc}"\n'
+                f'  "mood_musik": "{mood_desc}",\n'
+                f'  "rekomendasi_format_cover": "{cover_style_desc}"\n'
                 "}"
             )
             payload = {
@@ -579,8 +663,8 @@ def generate_converter_content(article):
                     {"role": "system", "content": groq_prompt},
                     {"role": "user", "content": user_txt + "\n/no_think"}
                 ],
-                "max_tokens": 1100,
-                "temperature": 0.3
+                "max_tokens": 1200,
+                "temperature": 0.25
             }
             r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=25)
             if r.status_code == 200:
@@ -596,7 +680,7 @@ def generate_converter_content(article):
                 headers = {"Authorization": f"Bearer {GH_TOKEN}", "Content-Type": "application/json"}
                 gh_prompt = (
                     f"{SYSTEM_PROMPT}\n\nHasilkan output HANYA JSON murni dengan properti: "
-                    "judul, alternatif_judul (array 5 judul), kata_kunci_utama, frasa_tebal, teras, tubuh_berita, penutup, sumber, mood_musik."
+                    "judul, alternatif_judul (array 5 judul), kata_kunci_utama, frasa_tebal, teras, tubuh_berita, penutup, sumber, mood_musik, rekomendasi_format_cover ('1'..'5')."
                 )
                 payload = {
                     "model": "gpt-4o-mini",
@@ -604,7 +688,7 @@ def generate_converter_content(article):
                         {"role": "system", "content": gh_prompt},
                         {"role": "user", "content": user_txt}
                     ],
-                    "temperature": 0.3
+                    "temperature": 0.25
                 }
                 r = requests.post(gh_url, headers=headers, json=payload, timeout=20)
                 if r.status_code == 200:
@@ -628,6 +712,10 @@ def finalize_converter_data(data, source_hint):
         sumber_raw = source_hint
     data["sumber"] = sumber_raw
     data["sumber_media"] = sumber_raw
+
+    rec_style = str(data.get("rekomendasi_format_cover", "1")).strip()
+    m_style = re.search(r"[1-5]", rec_style)
+    data["rekomendasi_format_cover"] = m_style.group(0) if m_style else "1"
     return data
 
 def build_full_article_text():
@@ -870,8 +958,10 @@ def extract_cutout_rgba(img_path):
             cutout = Image.open(BytesIO(out_bytes)).convert("RGBA")
             bbox = cutout.getbbox()
             if bbox:
-                cutout = cutout.crop(bbox)
-            return cutout
+                alpha_vals = list(cutout.split()[3].getdata())
+                non_empty = sum(1 for a in alpha_vals if a > 20)
+                if non_empty > len(alpha_vals) * 0.05:
+                    return cutout.crop(bbox)
         except Exception as e:
             print(f"Rembg fallback: {e}")
     return src
@@ -905,6 +995,15 @@ def paste_full_bleed_with_top_fade(canvas, src_img_path, y_start=780, fade_heigh
 
     canvas.alpha_composite(img, (0, y_start))
 
+def draw_missing_photo_placeholder(draw):
+    """Tampilkan placeholder rapi jika semua sumber gambar gagal, agar tidak terlihat kosong misterius."""
+    draw.rounded_rectangle([105, 885, 975, 1365], radius=34, fill=(242, 243, 245, 255), outline=(210, 214, 218, 255), width=3)
+    f_ph = get_nunito_font(28, weight="semibold")
+    msg = "Foto belum tersedia — Upload Foto / Generate Nano Banana"
+    bbox = draw.textbbox((0, 0), msg, font=f_ph)
+    tw = bbox[2] - bbox[0]
+    draw.text(((1080 - tw) // 2, 1110), msg, font=f_ph, fill=(130, 134, 138, 255))
+
 def create_converter_cover():
     W, H = 1080, 1920
     canvas = Image.new("RGBA", (W, H), (255, 255, 255, 255))
@@ -920,6 +1019,8 @@ def create_converter_cover():
     kata_kunci = clean_mountain_name(raw_kw)
     judul = state["selected_title"].strip()
     bold_phrase = state.get("bold_phrase", "")
+
+    has_src = os.path.exists(state["cover_source_img"])
 
     if style == "1":
         kw_len = len(kata_kunci)
@@ -946,7 +1047,7 @@ def create_converter_cover():
         lines, f_sub_size = format_cover_headline_lines(judul, max_w=885, start_size=44, min_size=35, mode="greedy")
         draw_multiline_text_advanced(canvas, draw, lines, f_sub_size, 665, text_dark, align="left", start_x=92, bold_phrase=bold_phrase)
 
-        if os.path.exists(state["cover_source_img"]):
+        if has_src:
             src_img = Image.open(state["cover_source_img"]).convert("RGBA")
             box_w, box_h = 870, 480
             img_r = src_img.width / src_img.height
@@ -962,6 +1063,8 @@ def create_converter_cover():
             mask = Image.new("L", (box_w, box_h), 0)
             ImageDraw.Draw(mask).rounded_rectangle([0, 0, box_w, box_h], radius=34, fill=255)
             canvas.paste(src_img, (105, 885), mask)
+        else:
+            draw_missing_photo_placeholder(draw)
 
     elif style == "2":
         kw_len = len(kata_kunci)
@@ -988,7 +1091,7 @@ def create_converter_cover():
         lines, f_sub_size = format_cover_headline_lines(judul, max_w=885, start_size=44, min_size=35, mode="greedy")
         draw_multiline_text_advanced(canvas, draw, lines, f_sub_size, 665, text_dark, align="left", start_x=92, bold_phrase=bold_phrase)
 
-        if os.path.exists(state["cover_source_img"]):
+        if has_src:
             cutout = extract_cutout_rgba(state["cover_source_img"])
             target_w = 940
             scale = target_w / cutout.width
@@ -1011,9 +1114,14 @@ def create_converter_cover():
             px = (W - target_w) // 2
             py = 1715 - target_h
             canvas.alpha_composite(cutout, (px, max(830, py)))
+        else:
+            draw_missing_photo_placeholder(draw)
 
     elif style == "3":
-        paste_full_bleed_with_top_fade(canvas, state["cover_source_img"], y_start=780, fade_height=90)
+        if has_src:
+            paste_full_bleed_with_top_fade(canvas, state["cover_source_img"], y_start=780, fade_height=90)
+        else:
+            draw_missing_photo_placeholder(draw)
 
         kw_len = len(kata_kunci)
         kw_size = 86 if kw_len <= 12 else 72
@@ -1039,7 +1147,10 @@ def create_converter_cover():
         )
 
     elif style == "4":
-        paste_full_bleed_with_top_fade(canvas, state["cover_source_img"], y_start=770, fade_height=190)
+        if has_src:
+            paste_full_bleed_with_top_fade(canvas, state["cover_source_img"], y_start=770, fade_height=190)
+        else:
+            draw_missing_photo_placeholder(draw)
 
         lines, f_sub_size = format_cover_headline_lines(judul, max_w=880, start_size=50, min_size=38, mode="balanced")
         words_all = judul.split()
@@ -1054,7 +1165,7 @@ def create_converter_cover():
         if os.path.exists(state["bg_illustration_img"]):
             paste_full_bleed_with_top_fade(canvas, state["bg_illustration_img"], y_start=650, fade_height=140)
 
-        if os.path.exists(state["cover_source_img"]):
+        if has_src:
             cutout = extract_cutout_rgba(state["cover_source_img"])
             target_h = 1150
             scale = target_h / cutout.height
@@ -1067,6 +1178,8 @@ def create_converter_cover():
             px = (W - target_w) // 2
             py = 1920 - target_h
             canvas.alpha_composite(cutout, (px, max(680, py)))
+        elif not os.path.exists(state["bg_illustration_img"]):
+            draw_missing_photo_placeholder(draw)
 
         lines, f_sub_size = format_cover_headline_lines(judul, max_w=890, start_size=52, min_size=38, mode="balanced")
         words_all = judul.split()
@@ -1204,7 +1317,7 @@ def create_video_overlays(custom_source=None):
     return path_logos, path_title
 
 # ==========================================
-# 7. SISTEM MUSIK INSTRUMENTAL STUDIO ASLI (100% BEBAS DENGUNGAN UFO)
+# 7. SISTEM MUSIK INSTRUMENTAL STUDIO ASLI
 # ==========================================
 def fetch_real_studio_instrumental(mood="chill", out_raw="downloaded_studio.mp3"):
     search_queries = {
@@ -1451,9 +1564,7 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
     filter_fade_title = "[2:v]format=rgba,fade=t=in:st=0:d=0.8:alpha=1[title_faded]"
 
     if mode == "pan_image":
-        if not os.path.exists(state["cover_source_img"]):
-            # Fallback jika belum ada foto: pakai cover final sebagai sumber
-            Image.open(state["final_cover_img"]).save(state["cover_source_img"])
+        vid_bg = state["cover_source_img"] if os.path.exists(state["cover_source_img"]) else state["final_cover_img"]
 
         vf = (
             "[0:v]scale=1350:1920:force_original_aspect_ratio=increase,"
@@ -1462,7 +1573,7 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
             "[with_logos][title_faded]overlay=0:0[outv]"
         )
         cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-t", "6", "-i", state["cover_source_img"],
+            "ffmpeg", "-y", "-loop", "1", "-t", "6", "-i", vid_bg,
             "-loop", "1", "-t", "6", "-i", overlay_logos,
             "-loop", "1", "-t", "6", "-i", overlay_title
         ]
@@ -1521,16 +1632,38 @@ def render_final_video(mode="pan_image", add_instrumental=True, bgm_override_pat
     return output_mp4
 
 # ==========================================
-# 8. HANDLER INTERAKTIF TELEGRAM (INPUT TEKS MANUAL & MENU LAST TOUCH)
+# 8. PIPELINE OTOMATISASI PENUH AI -> LAST TOUCH
 # ==========================================
+def finalize_auto_pipeline():
+    """Setelah teks & gambar siap, AI otomatis pilih format cover, bold, musik, render cover + video, lalu kirim Paket Final."""
+    data = state["converter_data"]
+    state["selected_title"] = data["opsi_judul"][0]
+    state["cover_style"] = data.get("rekomendasi_format_cover", "1")
+    state["bold_phrase"] = data.get("frasa_tebal", "") if state["cover_style"] in ["4", "5"] else ""
+    state["video_mode"] = "pan_image"
+    state["in_last_touch"] = True
+    state["title_changed_in_lt"] = False
+    state["music_gen_count"] = 0
+
+    if state["cover_style"] == "5" and not os.path.exists(state["bg_illustration_img"]) and GEMINI_API_KEY:
+        kw = data.get("kata_kunci_utama", "gunung berapi")
+        generate_nano_banana_art(f"erupting volcano mountain smoke illustration {kw}", save_path=state["bg_illustration_img"])
+
+    create_converter_cover()
+    mood_b = data.get("mood_musik") or "chill"
+    prepare_mood_audio(mood=mood_b, duration=6, force_new=False)
+    mp4_path = render_final_video(mode="pan_image", add_instrumental=True, bgm_override_path=state.get("approved_bgm_path"))
+    send_final_package(mp4_path)
+
 def send_news_candidate():
     markup = InlineKeyboardMarkup()
     if state["current_idx"] < len(state["articles"]):
         art = state["articles"][state["current_idx"]]
         state["article"] = art
+        markup.add(InlineKeyboardButton("⚡ Auto-Convert Paket Lengkap (Rekomendasi)", callback_data="news_auto"))
         markup.row(
-            InlineKeyboardButton("✅ Pilih Berita Ini", callback_data="news_accept"),
-            InlineKeyboardButton("🔄 Pilih Berita Lain", callback_data="news_next")
+            InlineKeyboardButton("🛠️ Mode Manual Step-by-Step", callback_data="news_accept"),
+            InlineKeyboardButton("🔄 Berita Lain", callback_data="news_next")
         )
         markup.add(InlineKeyboardButton("✍️ Input / Upload Teks Berita Sendiri", callback_data="news_custom_text"))
         idx_num = state["current_idx"] + 1
@@ -1541,31 +1674,33 @@ def send_news_candidate():
         markup.add(InlineKeyboardButton("❌ Tutup Sesi", callback_data="lt_finish"))
         safe_send_message(TELEGRAM_CHAT_ID, "⚠️ Semua kandidat berita otomatis sudah ditampilkan. Anda bisa memasukkan teks berita sendiri atau menutup sesi.", reply_markup=markup)
 
-def process_custom_news_text(raw_text):
-    """Memproses teks berita yang diinput/diupload manual oleh user"""
+def process_custom_news_text(raw_text, auto_mode=True):
+    """Memproses teks berita yang diinput/diupload manual oleh user."""
+    clear_temp_media()
     clean_raw = raw_text.strip()
     first_line = clean_raw.splitlines()[0].strip()[:120]
     state["article"] = CustomArticle(title=first_line, summary=clean_raw[:500], link="")
-    state["full_article_text"] = clean_raw[:3500]
+    state["full_article_text"] = clean_raw[:4000]
     state["cta_choice"] = "otomatis"
-    state["is_ai_art"] = False
-    state["custom_cover_source"] = ""
     state["in_last_touch"] = False
     state["title_changed_in_lt"] = False
     state["music_gen_count"] = 0
 
     state["converter_data"] = generate_converter_content(state["article"])
-    state["selected_title"] = state["converter_data"]["opsi_judul"][0]
-    state["bold_phrase"] = ""
-    state["cover_style"] = "1"
 
-    # Cari gambar pendukung dari judul hasil konversi, atau fallback ke Nano Banana
     kw_search = state["converter_data"].get("judul") or state["converter_data"].get("kata_kunci_utama", "pendakian gunung")
     if not search_bing_fallback_image(kw_search):
-        generate_nano_banana_art(state["converter_data"].get("kata_kunci_utama", "pendaki gunung"))
+        ok, msg = generate_nano_banana_art(state["converter_data"].get("kata_kunci_utama", "pendaki gunung"))
+        state["cover_photo_status"] = f"AI Nano Banana ({msg})" if ok else f"Gagal ambil foto ({msg})"
 
-    cover_path = create_converter_cover()
-    send_cover_preview(cover_path)
+    if auto_mode:
+        finalize_auto_pipeline()
+    else:
+        state["selected_title"] = state["converter_data"]["opsi_judul"][0]
+        state["bold_phrase"] = ""
+        state["cover_style"] = state["converter_data"].get("rekomendasi_format_cover", "1")
+        cover_path = create_converter_cover()
+        send_cover_preview(cover_path)
 
 def send_cover_preview(cover_path):
     mood_raw = state["converter_data"].get("mood_musik") or "chill"
@@ -1582,6 +1717,7 @@ def send_cover_preview(cover_path):
     cap_txt = (
         f"📌 *Preview Cover CampersMagz*\n"
         f"📐 Format Aktif: `{cur_style_name}`\n"
+        f"🖼️ Sumber Foto: `{state.get('cover_photo_status') or 'Tersedia'}`\n"
         f"🎵 Suasana Musik Berita: `{mood_t}`"
     )
     with open(cover_path, "rb") as ph:
@@ -1724,10 +1860,23 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "Silakan kirim teks berita...")
             safe_send_message(
                 TELEGRAM_CHAT_ID,
-                "✍️ *INPUT TEKS BERITA SENDIRI*\n\n"
+                "✍️ *INPUT TEKS BERITA SENDIRI (AUTO-CONVERT)*\n\n"
                 "Silakan *copy-paste teks berita* langsung ke chat ini (atau kirim file `.txt`).\n"
-                "💡 _Tips: Cantumkan juga nama media sumbernya di dalam teks agar kredit otomatis akurat._"
+                "AI akan langsung membuatkan Cover, Video 6s, Musik, & Caption siap finalisasi!"
             )
+
+        elif data == "news_auto":
+            bot.answer_callback_query(call.id, "Memproses paket lengkap otomatis...")
+            safe_send_message(
+                TELEGRAM_CHAT_ID,
+                "⚡ *AUTO-CONVERT BERJALAN*\n"
+                "Sedang mengekstrak artikel penuh, memilih foto/ilustrasi, menyusun caption CampersMagz, "
+                "merender cover terbaik, dan menyiapkan video 6 detik + musik..."
+            )
+            scrape_full_article_and_image(state["article"])
+            state["cta_choice"] = "otomatis"
+            state["converter_data"] = generate_converter_content(state["article"])
+            finalize_auto_pipeline()
 
         elif data == "news_accept":
             bot.answer_callback_query(call.id, "Memproses artikel penuh...")
@@ -1737,7 +1886,7 @@ def handle_callbacks(call):
             state["converter_data"] = generate_converter_content(state["article"])
             state["selected_title"] = state["converter_data"]["opsi_judul"][0]
             state["bold_phrase"] = ""
-            state["cover_style"] = "1"
+            state["cover_style"] = state["converter_data"].get("rekomendasi_format_cover", "1")
             state["in_last_touch"] = False
             state["title_changed_in_lt"] = False
             state["music_gen_count"] = 0
@@ -1767,6 +1916,7 @@ def handle_callbacks(call):
             kw = state["converter_data"].get("kata_kunci_utama", "pendaki gunung")
             success, msg_detail = generate_nano_banana_art(kw)
             if success:
+                state["cover_photo_status"] = f"AI Nano Banana ({msg_detail})"
                 if state["cover_style"] in ["1", "2"]:
                     state["cover_style"] = "3"
                 cover_path = create_converter_cover()
@@ -1810,10 +1960,7 @@ def handle_callbacks(call):
                 reset_waiting_flags()
                 state["waiting_for_custom_title"] = True
                 bot.answer_callback_query(call.id, "Tulis judul Anda...")
-                safe_send_message(
-                    TELEGRAM_CHAT_ID,
-                    "✏️ *Silakan kirimkan teks judul buatan Anda sendiri:*"
-                )
+                safe_send_message(TELEGRAM_CHAT_ID, "✏️ *Silakan kirimkan teks judul buatan Anda sendiri:*")
             else:
                 idx = int(data.split("_")[1])
                 state["selected_title"] = state["converter_data"]["opsi_judul"][idx]
@@ -1944,7 +2091,6 @@ def handle_callbacks(call):
             mp4 = render_final_video(mode=v_mode, add_instrumental=False)
             send_final_package(mp4)
 
-        # === HANDLER MENU LAST TOUCH ===
         elif data == "lt_title":
             bot.answer_callback_query(call.id, "Ubah Judul...")
             send_title_options()
@@ -1980,9 +2126,15 @@ def handle_callbacks(call):
             )
             safe_send_message(TELEGRAM_CHAT_ID, "🎬 *PILIH OPSI VIDEO BARU:*", reply_markup=markup)
 
+        elif data == "lt_skip":
+            state["current_idx"] += 1
+            state["in_last_touch"] = False
+            bot.answer_callback_query(call.id, "Skip ke berita berikutnya...")
+            send_news_candidate()
+
         elif data == "lt_finish":
             bot.answer_callback_query(call.id, "Sesi ditutup!")
-            safe_send_message(TELEGRAM_CHAT_ID, "🎉 *Selesai!* Sesi ditutup dan GitHub Action dihentikan dengan aman.")
+            safe_send_message(TELEGRAM_CHAT_ID, "🎉 *Selesai!* Konten siap upload & sesi ditutup dengan aman.")
             bot.stop_polling()
 
     except Exception as e:
@@ -1997,9 +2149,9 @@ def handle_user_text_inputs(message):
             safe_send_message(TELEGRAM_CHAT_ID, "⚠️ Teks berita terlalu singkat. Silakan kirimkan isi berita yang lebih lengkap.")
             return
         state["waiting_for_custom_news"] = False
-        safe_send_message(TELEGRAM_CHAT_ID, "⏳ *Teks berita diterima!* Sedang mengonversi sesuai standar CampersMagz & menyiapkan cover...")
+        safe_send_message(TELEGRAM_CHAT_ID, "⚡ *Teks berita diterima!* Sedang auto-convert Cover, Video 6s, Musik, & Caption...")
         try:
-            process_custom_news_text(raw_news)
+            process_custom_news_text(raw_news, auto_mode=True)
         except Exception as e:
             safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal memproses teks berita: {e}", parse_mode=None)
         return
@@ -2040,6 +2192,8 @@ def handle_user_cover_photo(message):
         else:
             state["custom_cover_source"] = ""
 
+        state["has_cover_photo"] = True
+        state["cover_photo_status"] = "Upload Manual User"
         state["is_ai_art"] = False
         state["waiting_for_cover_upload"] = False
         new_cov = create_converter_cover()
@@ -2077,7 +2231,6 @@ def handle_user_custom_audio(message):
 
 @bot.message_handler(content_types=["video", "document"])
 def handle_user_video(message):
-    # 1. Jika user mengirim file .txt saat menunggu teks berita manual
     if state.get("waiting_for_custom_news") and message.document:
         try:
             f_name = (message.document.file_name or "").lower()
@@ -2087,14 +2240,13 @@ def handle_user_video(message):
                 r = requests.get(file_url, timeout=30)
                 raw_news = r.content.decode("utf-8", errors="ignore").strip()
                 state["waiting_for_custom_news"] = False
-                safe_send_message(TELEGRAM_CHAT_ID, "⏳ *File teks berita diterima!* Sedang mengonversi sesuai standar CampersMagz...")
-                process_custom_news_text(raw_news)
+                safe_send_message(TELEGRAM_CHAT_ID, "⚡ *File teks berita diterima!* Sedang auto-convert paket lengkap...")
+                process_custom_news_text(raw_news, auto_mode=True)
                 return
         except Exception as e:
             safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal membaca file teks: {e}", parse_mode=None)
             return
 
-    # 2. Jika user sedang di tahap upload musik custom dan mengirim video Reels untuk diambil suaranya
     if state.get("waiting_for_audio_upload"):
         try:
             vid_obj = message.video or message.document
@@ -2119,7 +2271,6 @@ def handle_user_video(message):
             safe_send_message(TELEGRAM_CHAT_ID, f"⚠️ Gagal mengekstrak audio dari video: {e}", parse_mode=None)
             return
 
-    # 3. Jika user sedang upload video untuk konten Reels
     if not state["waiting_for_video_upload"]:
         return
     try:
@@ -2157,7 +2308,7 @@ def handle_user_video(message):
             TELEGRAM_CHAT_ID,
             "✅ *Video berhasil diterima!*\n\n"
             "🎶 *Pilih pengaturan musik untuk video Anda:*\n"
-            "• Jika pilih *Generate Musik Instrumental*, Anda akan mendengarkan preview musiknya terlebih dahulu (bisa di-generate ulang sampai cocok).\n"
+            "• Jika pilih *Generate Musik Instrumental*, Anda akan mendengarkan preview musiknya terlebih dahulu.\n"
             "• Jika pilih *Tetap Gunakan Musik/Audio Asli Video*, video langsung diedit menggunakan suara bawaan video Anda.",
             reply_markup=markup
         )
@@ -2187,8 +2338,13 @@ def send_final_package(mp4_path):
 
     bot.send_message(TELEGRAM_CHAT_ID, f"📝 CAPTION SIAP POSTING (TINGGAL SALIN):\n\n{full_text}")
 
-    # Panel Last Touch: memungkinkan revisi komponen mana pun sebelum sesi ditutup
+    cur_style = COVER_STYLES.get(str(state.get("cover_style", "1")), "Format 1")
+    mood_str = str(state["converter_data"].get("mood_musik") or "chill").upper()
+    photo_info = state.get("cover_photo_status") or "Tersedia"
+
     markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Siap Up! Selesai & Tutup Sesi", callback_data="lt_finish"))
+    markup.add(InlineKeyboardButton("⏭️ Tolak / Skip ke Berita Lain", callback_data="lt_skip"))
     markup.row(
         InlineKeyboardButton("✏️ Ganti Judul", callback_data="lt_title"),
         InlineKeyboardButton("🔠 Ganti Gaya Bold", callback_data="lt_bold")
@@ -2202,13 +2358,14 @@ def send_final_package(mp4_path):
         InlineKeyboardButton("🎵 Ganti Musik", callback_data="lt_music")
     )
     markup.add(InlineKeyboardButton("🎬 Ganti Video (Pan / Upload Baru)", callback_data="lt_video"))
-    markup.add(InlineKeyboardButton("✅ Selesai & Tutup Sesi", callback_data="lt_finish"))
 
     safe_send_message(
         TELEGRAM_CHAT_ID,
-        "✨ *LAST TOUCH — PAKET BERITA SIAP UPLOAD*\n\n"
-        "Cek kembali Cover, Video, dan Caption di atas. Jika ada bagian yang ingin direvisi, pilih tombol di bawah ini.\n"
-        "Jika sudah beres semua, tekan *Selesai & Tutup Sesi* untuk menghentikan Action.",
+        "✨ *LAST TOUCH — PAKET BERITA SIAP FINALISASI*\n\n"
+        f"📐 Format Cover: `{cur_style}`\n"
+        f"🖼️ Foto Cover: `{photo_info}`\n"
+        f"🎵 Musik Video: `{mood_str}`\n\n"
+        "Tinggal cek Cover, Video, dan Caption di atas. Jika sudah cocok klik *Siap Up!*, atau pilih tombol revisi di bawah:",
         reply_markup=markup
     )
 
@@ -2216,4 +2373,3 @@ if __name__ == "__main__":
     fetch_articles()
     send_news_candidate()
     bot.infinity_polling(timeout=20, long_polling_timeout=10)
-# === END OF SCRIPT ===
